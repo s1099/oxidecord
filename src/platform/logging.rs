@@ -1,7 +1,8 @@
 //! Runtime errors and panics, appended to `oxidecord.log` beside the prefs.
 //!
 //! Release builds have no console, so without this a failure leaves no trace.
-//! The `log` facade also catches gpui's own error reports.
+//! The `log` facade also catches gpui's own error reports. On Windows, native crashes
+//! (access violations in drivers, codecs, the webview) are logged too, with a minidump.
 
 use std::{
     backtrace::Backtrace,
@@ -24,6 +25,12 @@ static LOGGER: Logger = Logger;
 
 pub fn init() {
     *FILE.lock().unwrap_or_else(|p| p.into_inner()) = open();
+    // Sessions share one file; this marks where each begins.
+    write_line(&format!(
+        "--- oxidecord {} started (pid {}) ---",
+        env!("CARGO_PKG_VERSION"),
+        std::process::id()
+    ));
     if log::set_logger(&LOGGER).is_ok() {
         log::set_max_level(LevelFilter::Warn);
     }
@@ -37,6 +44,9 @@ pub fn init() {
         write_line(&format!("PANIC [thread {name}] {info}\n{backtrace}"));
         default_hook(info);
     }));
+
+    #[cfg(windows)]
+    native::install();
 }
 
 fn open() -> Option<File> {
@@ -51,9 +61,12 @@ fn open() -> Option<File> {
 }
 
 fn write_line(line: &str) {
-    let stamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f");
     // A poisoned lock is still a usable file, and a panic hook must not panic again.
-    let mut file = FILE.lock().unwrap_or_else(|p| p.into_inner());
+    write_to(&mut FILE.lock().unwrap_or_else(|p| p.into_inner()), line);
+}
+
+fn write_to(file: &mut Option<File>, line: &str) {
+    let stamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f");
     if let Some(file) = file.as_mut() {
         _ = writeln!(file, "{stamp} {line}");
     }
@@ -79,5 +92,117 @@ impl Log for Logger {
         if let Some(file) = FILE.lock().unwrap_or_else(|p| p.into_inner()).as_mut() {
             _ = file.flush();
         }
+    }
+}
+
+#[cfg(windows)]
+mod native {
+    use std::{fs::File, os::windows::io::AsRawHandle, sync::TryLockError};
+
+    use windows::{
+        Win32::{
+            Foundation::{EXCEPTION_ACCESS_VIOLATION, HANDLE, HMODULE},
+            System::{
+                Diagnostics::Debug::{
+                    EXCEPTION_POINTERS, MINIDUMP_EXCEPTION_INFORMATION, MiniDumpWithThreadInfo,
+                    MiniDumpWriteDump, SetUnhandledExceptionFilter,
+                },
+                LibraryLoader::{
+                    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                    GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW,
+                    GetModuleHandleExW,
+                },
+                Threading::{GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId},
+            },
+        },
+        core::PCWSTR,
+    };
+
+    use super::{FILE, prefs, write_to};
+
+    const DUMP_NAME: &str = "oxidecord.dmp";
+    /// Continue to Windows' own handling, so the crash dialog and WER still happen.
+    const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
+
+    pub fn install() {
+        unsafe { SetUnhandledExceptionFilter(Some(filter)) };
+    }
+
+    unsafe extern "system" fn filter(info: *const EXCEPTION_POINTERS) -> i32 {
+        let Some(record) =
+            (unsafe { info.as_ref() }).and_then(|i| unsafe { i.ExceptionRecord.as_ref() })
+        else {
+            return EXCEPTION_CONTINUE_SEARCH;
+        };
+        let address = record.ExceptionAddress as usize;
+        let mut line = format!(
+            "CRASH [thread {}] exception 0x{:08X} at {}",
+            unsafe { GetCurrentThreadId() },
+            record.ExceptionCode.0 as u32,
+            locate(address),
+        );
+        if record.ExceptionCode == EXCEPTION_ACCESS_VIOLATION && record.NumberParameters >= 2 {
+            let access = match record.ExceptionInformation[0] {
+                0 => "read",
+                1 => "write",
+                8 => "execute",
+                _ => "access",
+            };
+            line += &format!(" ({access} of 0x{:X})", record.ExceptionInformation[1]);
+        }
+        let dumped = write_dump(info);
+        if dumped {
+            line += &format!(", minidump in {DUMP_NAME}");
+        }
+        // The crashing thread may already hold the lock; waiting on it would hang instead of exit.
+        match FILE.try_lock() {
+            Ok(mut file) => write_to(&mut file, &line),
+            Err(TryLockError::Poisoned(p)) => write_to(&mut p.into_inner(), &line),
+            Err(TryLockError::WouldBlock) => {}
+        }
+        EXCEPTION_CONTINUE_SEARCH
+    }
+
+    /// `module.dll+0xoffset`: unlike the raw address, stable across runs and machines.
+    fn locate(address: usize) -> String {
+        let mut module = HMODULE::default();
+        let found = unsafe {
+            GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
+                    | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                PCWSTR(address as *const u16),
+                &mut module,
+            )
+        };
+        if found.is_err() {
+            return format!("0x{address:X} (no module)");
+        }
+        let mut path = [0u16; 512];
+        let len = unsafe { GetModuleFileNameW(Some(module), &mut path) } as usize;
+        let path = String::from_utf16_lossy(&path[..len]);
+        format!("{path}+0x{:X}", address - module.0 as usize)
+    }
+
+    fn write_dump(info: *const EXCEPTION_POINTERS) -> bool {
+        let Some(file) = prefs::config_file(DUMP_NAME).and_then(|p| File::create(p).ok()) else {
+            return false;
+        };
+        let exception = MINIDUMP_EXCEPTION_INFORMATION {
+            ThreadId: unsafe { GetCurrentThreadId() },
+            ExceptionPointers: info as *mut _,
+            ClientPointers: false.into(),
+        };
+        unsafe {
+            MiniDumpWriteDump(
+                GetCurrentProcess(),
+                GetCurrentProcessId(),
+                HANDLE(file.as_raw_handle()),
+                MiniDumpWithThreadInfo,
+                Some(&exception),
+                None,
+                None,
+            )
+        }
+        .is_ok()
     }
 }
