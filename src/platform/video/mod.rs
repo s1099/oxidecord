@@ -113,6 +113,7 @@ impl VideoPlayer {
             frames_in_flight: AtomicUsize::new(0),
         });
 
+        let url = prefer_h264(url);
         let thread_control = control.clone();
         let thread_events = events.clone();
         let spawned = std::thread::Builder::new()
@@ -216,6 +217,25 @@ fn play(url: String, target: (u32, u32), control: &Control, events: &UnboundedSe
     }
 }
 
+/// Tenor serves every clip as both WebM and MP4, its media id's suffix choosing which, so a
+/// WebM link (as some saved favorites are) is swapped for its H.264 twin: Windows ships no
+/// VP8/VP9 decoder, and the third-party ones machines pick up have fail-fasted the app.
+fn prefer_h264(url: String) -> String {
+    const WEBM: &str = "AAAPs/";
+    let Some(rest) = url.strip_prefix("https://media.tenor.com/") else {
+        return url;
+    };
+    match rest.split_once(WEBM) {
+        Some((id, name)) if !id.contains('/') => {
+            let name = name
+                .strip_suffix(".webm")
+                .map_or(name.to_owned(), |stem| format!("{stem}.mp4"));
+            format!("https://media.tenor.com/{id}AAAPo/{name}")
+        }
+        _ => url,
+    }
+}
+
 /// The whole file lands before playback so the decoder gets a seekable local
 /// file; scrubbing then needs no byte-range support.
 fn fetch_to_temp(url: &str, control: &Control) -> Result<PathBuf, String> {
@@ -309,6 +329,7 @@ fn clip_decoders() -> &'static mpsc::Sender<ClipJob> {
 
 /// `target` is in physical pixels.
 pub async fn decode_loop(url: String, target: (u32, u32)) -> Result<LoopingClip, String> {
+    let url = prefer_h264(url);
     let label = format!("decoding clip {url}");
     let path = temp_path("gif");
     runtime::run(download(url, path.clone(), || false))
@@ -331,4 +352,29 @@ pub async fn decode_loop(url: String, target: (u32, u32)) -> Result<LoopingClip,
         .await
         .map_err(|_| String::from("The clip decoders stopped."))??;
     Ok(LoopingClip { frames, duration })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::prefer_h264;
+
+    #[test]
+    fn tenor_webm_becomes_mp4() {
+        assert_eq!(
+            prefer_h264(
+                "https://media.tenor.com/pZVhtVrNefQAAAPs/spy-x-family-yor-forger.webm".into()
+            ),
+            "https://media.tenor.com/pZVhtVrNefQAAAPo/spy-x-family-yor-forger.mp4"
+        );
+    }
+
+    #[test]
+    fn other_links_are_kept() {
+        for url in [
+            "https://media.tenor.com/zXCbu7b7qA8AAAPo/bocchi-the-rock-bocchi-the-rock-gif.mp4",
+            "https://cdn.discordapp.com/attachments/1/2/clip.webm",
+        ] {
+            assert_eq!(prefer_h264(url.into()), url);
+        }
+    }
 }

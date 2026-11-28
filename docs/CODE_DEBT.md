@@ -93,6 +93,9 @@ Entry format:
 - **Fail-fasts leave no stack** — a `0xC0000409` skips `SetUnhandledExceptionFilter`, so it
   gets no `CRASH` line or minidump; only work wrapped in `logging::breadcrumb` is named
   afterwards, and only clip decoding is. `src/platform/logging.rs:88`
+- **Third-party codecs run in-process** — only Tenor WebM links are swapped for MP4; any other
+  VP8/VP9 clip still goes through whatever decoder the machine has, and one that fail-fasts
+  takes the app down. Decoding in a child process would contain it. `src/platform/video/mod.rs`
 
 ## Stickers
 
