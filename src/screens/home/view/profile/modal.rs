@@ -61,7 +61,7 @@ impl HomeScreen {
         let height = (f32::from(viewport.height) - MARGIN * 2.).min(MAX_HEIGHT);
 
         let close = Button::new("profile-modal-close")
-            .icon(Icon::default().path("icons/x.svg"))
+            .icon(IconName::Close)
             .ghost()
             .small()
             .tooltip("Close (Esc)")
