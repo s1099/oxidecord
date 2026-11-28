@@ -49,6 +49,11 @@ fn main() {
         ui::twemoji::init(cx);
         ui::avatar::init(cx);
         platform::updater::init(cx);
+        cx.on_app_quit(|_| {
+            platform::logging::quit();
+            async {}
+        })
+        .detach();
 
         // No context, so these resolve ahead of the text input's own paste/copy;
         // the handlers pass the keystroke on unless there's an image or a list selection.

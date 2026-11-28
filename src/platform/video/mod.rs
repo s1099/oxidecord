@@ -18,13 +18,14 @@ mod backend;
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::Duration;
 
 use futures::channel::mpsc::UnboundedSender;
+use futures::channel::oneshot;
 
-use super::{http, runtime};
+use super::{http, logging, runtime};
 use clock::AudioRing;
 
 /// Decoded frames in flight to the UI before the decoder starts dropping them.
@@ -278,16 +279,56 @@ pub struct LoopingClip {
 /// than letting a channel full of them add up. A few seconds at full rate.
 const LOOP_BUDGET: usize = 24 * 1024 * 1024;
 
-/// `target` is in physical pixels. The decode runs on whichever thread awaits
-/// this, so call it from a background executor.
+/// Clips decode on threads of their own rather than gpui's pool, a few at a time: a
+/// favorites tab would otherwise start dozens at once, and a decoder that fail-fasts
+/// would leave every one of them in the crash log's breadcrumbs.
+const CLIP_DECODERS: usize = 2;
+
+type ClipJob = Box<dyn FnOnce() + Send>;
+
+fn clip_decoders() -> &'static mpsc::Sender<ClipJob> {
+    static SENDER: OnceLock<mpsc::Sender<ClipJob>> = OnceLock::new();
+    SENDER.get_or_init(|| {
+        let (sender, receiver) = mpsc::channel::<ClipJob>();
+        let receiver = Arc::new(Mutex::new(receiver));
+        for index in 0..CLIP_DECODERS {
+            let receiver = receiver.clone();
+            _ = std::thread::Builder::new()
+                .name(format!("clip-decode-{index}"))
+                .spawn(move || {
+                    loop {
+                        let job = receiver.lock().unwrap_or_else(|p| p.into_inner()).recv();
+                        let Ok(job) = job else { return };
+                        job();
+                    }
+                });
+        }
+        sender
+    })
+}
+
+/// `target` is in physical pixels.
 pub async fn decode_loop(url: String, target: (u32, u32)) -> Result<LoopingClip, String> {
+    let label = format!("decoding clip {url}");
     let path = temp_path("gif");
     runtime::run(download(url, path.clone(), || false))
         .await
         .map_err(|err| format!("Couldn't download the video: {err}"))??;
 
-    let result = backend::decode_all(&path, target, LOOP_BUDGET);
-    let _ = std::fs::remove_file(&path);
-    let (frames, duration) = result?;
+    let (done, result) = oneshot::channel();
+    let job = Box::new(move || {
+        // Scrolled away while queued.
+        if !done.is_canceled() {
+            let _breadcrumb = logging::breadcrumb(label);
+            _ = done.send(backend::decode_all(&path, target, LOOP_BUDGET));
+        }
+        let _ = std::fs::remove_file(&path);
+    });
+    clip_decoders()
+        .send(job)
+        .map_err(|_| String::from("The clip decoders stopped."))?;
+    let (frames, duration) = result
+        .await
+        .map_err(|_| String::from("The clip decoders stopped."))??;
     Ok(LoopingClip { frames, duration })
 }

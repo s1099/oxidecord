@@ -3,12 +3,17 @@
 //! Release builds have no console, so without this a failure leaves no trace.
 //! The `log` facade also catches gpui's own error reports. On Windows, native crashes
 //! (access violations in drivers, codecs, the webview) are logged too, with a minidump.
+//! A fail-fast (`0xC0000409`) skips every handler, so risky native work leaves a
+//! [`breadcrumb`] on disk instead, logged by the next launch if it was never cleared.
 
 use std::{
     backtrace::Backtrace,
     fs::{self, File, OpenOptions},
     io::Write,
-    sync::Mutex,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
 };
 
 use log::{Level, LevelFilter, Log, Metadata, Record};
@@ -17,11 +22,16 @@ use super::prefs;
 
 const FILE_NAME: &str = "oxidecord.log";
 const OLD_FILE_NAME: &str = "oxidecord.old.log";
+const BREADCRUMB_NAME: &str = "oxidecord.inflight";
 /// Past this the log is moved aside at startup, so it can't grow unbounded.
 const MAX_BYTES: u64 = 1024 * 1024;
 
 static FILE: Mutex<Option<File>> = Mutex::new(None);
 static LOGGER: Logger = Logger;
+static IN_FLIGHT: Mutex<Vec<(u64, String)>> = Mutex::new(Vec::new());
+static NEXT_BREADCRUMB: AtomicU64 = AtomicU64::new(0);
+/// Set on quit: work still running then would otherwise write its breadcrumbs back.
+static QUITTING: AtomicBool = AtomicBool::new(false);
 
 pub fn init() {
     *FILE.lock().unwrap_or_else(|p| p.into_inner()) = open();
@@ -31,6 +41,7 @@ pub fn init() {
         env!("CARGO_PKG_VERSION"),
         std::process::id()
     ));
+    report_breadcrumbs();
     if log::set_logger(&LOGGER).is_ok() {
         log::set_max_level(LevelFilter::Warn);
     }
@@ -69,6 +80,61 @@ fn write_to(file: &mut Option<File>, line: &str) {
     let stamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f");
     if let Some(file) = file.as_mut() {
         _ = writeln!(file, "{stamp} {line}");
+    }
+}
+
+/// Marks `what` as under way until dropped. A process that dies first, other than by
+/// [`quit`], leaves it on disk for the next launch.
+pub fn breadcrumb(what: String) -> Breadcrumb {
+    let id = NEXT_BREADCRUMB.fetch_add(1, Ordering::Relaxed);
+    let mut in_flight = IN_FLIGHT.lock().unwrap_or_else(|p| p.into_inner());
+    in_flight.push((id, what));
+    save_breadcrumbs(&in_flight);
+    Breadcrumb(id)
+}
+
+pub struct Breadcrumb(u64);
+
+impl Drop for Breadcrumb {
+    fn drop(&mut self) {
+        let mut in_flight = IN_FLIGHT.lock().unwrap_or_else(|p| p.into_inner());
+        in_flight.retain(|(id, _)| *id != self.0);
+        save_breadcrumbs(&in_flight);
+    }
+}
+
+/// A clean exit, so nothing still running is blamed for it.
+pub fn quit() {
+    QUITTING.store(true, Ordering::Relaxed);
+    if let Some(path) = prefs::config_file(BREADCRUMB_NAME) {
+        _ = fs::remove_file(path);
+    }
+}
+
+fn save_breadcrumbs(in_flight: &[(u64, String)]) {
+    if QUITTING.load(Ordering::Relaxed) {
+        return;
+    }
+    let Some(path) = prefs::config_file(BREADCRUMB_NAME) else {
+        return;
+    };
+    if in_flight.is_empty() {
+        _ = fs::remove_file(path);
+    } else {
+        let lines: Vec<&str> = in_flight.iter().map(|(_, what)| what.as_str()).collect();
+        _ = fs::write(path, lines.join("\n"));
+    }
+}
+
+fn report_breadcrumbs() {
+    let Some(path) = prefs::config_file(BREADCRUMB_NAME) else {
+        return;
+    };
+    if let Ok(left) = fs::read_to_string(&path) {
+        write_line(&format!(
+            "WARN the last session died while these were under way:\n{left}"
+        ));
+        _ = fs::remove_file(path);
     }
 }
 

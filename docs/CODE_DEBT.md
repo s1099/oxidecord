@@ -88,6 +88,12 @@ Entry format:
 - **Favorites have no poster** — a favorite saves only its media URL, so its tile is blank
   until the clip decodes. `src/screens/home/gifs.rs:90`
 
+## Crash logging
+
+- **Fail-fasts leave no stack** — a `0xC0000409` skips `SetUnhandledExceptionFilter`, so it
+  gets no `CRASH` line or minidump; only work wrapped in `logging::breadcrumb` is named
+  afterwards, and only clip decoding is. `src/platform/logging.rs:88`
+
 ## Stickers
 
 - **Recently used stickers are local** — kept in `prefs.json`, not synced through Discord's
