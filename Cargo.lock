@@ -6394,7 +6394,7 @@ dependencies = [
 
 [[package]]
 name = "oxidecord"
-version = "0.15.5"
+version = "0.16.0"
 dependencies = [
  "aes-gcm",
  "anyhow",
