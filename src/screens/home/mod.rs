@@ -19,6 +19,7 @@ mod gifs;
 mod history_cache;
 mod media;
 mod member_list_cache;
+mod navigation;
 mod popups;
 mod quick_switcher;
 mod search;

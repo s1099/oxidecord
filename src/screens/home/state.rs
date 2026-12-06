@@ -32,6 +32,7 @@ use super::gifs::{FavoriteGifState, GifHome};
 use super::history_cache::HistoryCache;
 use super::media::VideoPlayback;
 use super::member_list_cache::MemberListCache;
+use super::navigation::Navigation;
 use super::popups::{
     EmojiPicker, GifPicker, ImageViewer, PinsPopup, ProfileModal, ProfilePopup, Reactors,
     StickerPicker, ThreadsPopup,
@@ -155,6 +156,8 @@ pub struct HomeScreen {
     pub(super) channel_index: HashMap<Id<ChannelMarker>, (usize, usize)>,
     pub(super) last_guild_channel: HashMap<Id<GuildMarker>, Id<ChannelMarker>>,
     pub(super) last_dm: Option<Id<ChannelMarker>>,
+    /// The mouse's back and forward buttons step through this.
+    pub(super) navigation: Navigation,
     pub(super) selected_channel: Option<Id<ChannelMarker>>,
     /// A selected DM reuses `selected_channel` and the message plumbing.
     pub(super) dms: DmList,
@@ -441,6 +444,7 @@ impl HomeScreen {
                 })
                 .collect(),
             last_dm: None,
+            navigation: Navigation::default(),
             selected_channel: None,
             dms: DmList::default(),
             collapsed_categories: HashSet::new(),

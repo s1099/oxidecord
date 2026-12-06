@@ -62,6 +62,7 @@ impl Render for HomeScreen {
         self.sync_at_bottom(cx);
 
         self.sync_member_list();
+        self.sync_navigation();
         self.friends.wide = window.viewport_size().width >= px(friends::ACTIVE_NOW_MIN_WINDOW);
         self.sync_search_scope(window, cx);
 
@@ -132,6 +133,14 @@ impl Render for HomeScreen {
                         this.focus_handle.focus(window, cx);
                     }
                 }),
+            )
+            .on_mouse_down(
+                MouseButton::Navigate(NavigationDirection::Back),
+                cx.listener(|this, _, window, cx| this.navigate_back(window, cx)),
+            )
+            .on_mouse_down(
+                MouseButton::Navigate(NavigationDirection::Forward),
+                cx.listener(|this, _, window, cx| this.navigate_forward(window, cx)),
             )
             .on_modifiers_changed(cx.listener(|this, event: &ModifiersChangedEvent, _, cx| {
                 if this.shift_held != event.modifiers.shift {
